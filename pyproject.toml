@@ -1,0 +1,12 @@
+[project]
+name = "loopgraft"
+version = "0.1.0"
+description = "Training-free latent iteration (block-mode RK looping) for HF decoder-only transformers, with KV-cache-correct generation"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = ["torch>=2.1", "transformers>=4.46"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
