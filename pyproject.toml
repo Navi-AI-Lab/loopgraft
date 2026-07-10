@@ -1,6 +1,6 @@
 [project]
 name = "loopgraft"
-version = "0.1.0"
+version = "0.1.1"
 description = "Training-free latent iteration (block-mode RK looping) for HF decoder-only transformers, with KV-cache-correct generation"
 readme = "README.md"
 license = {text = "Apache-2.0"}
