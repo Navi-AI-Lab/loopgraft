@@ -67,14 +67,51 @@ verify_fidelity(model, prompt_ids, {"floor": None, "rk": cfg},
 ## Decode benchmark
 
 ```bash
-python -m loopgraft.bench --model /path/to/model --window 22 26 --batches 1 8 16 24
+python -m loopgraft.bench --model /path/to/model --window 22 26 \
+    --batches 1 8 16 24 --ctx 1024 4096 --mem-bw-gbs 273
 ```
 
-Reports plain vs grafted decode steps/s across batch sizes. On unified-memory
-boxes like GB10 the decode ceiling is roughly `mem_bandwidth / weight_bytes`;
-host overhead amortizes with batch — measure before attributing cost to the
-loop. Expected loop cost ≈ `K × window_size / num_layers` extra layer passes
-per token.
+Reports plain vs grafted decode steps/s across batch sizes and context depths,
+against two printed references: the weight-bandwidth ceiling
+(`mem_bandwidth / weight_bytes` — the right mental model on unified-memory
+boxes like GB10) and the graft's **ideal overhead** `1 + K × window/num_layers`
+(its irreducible extra weight traffic; 1.25× for the default 4/48 @ K=3).
+`vs ideal` ≈ 1.0 means the loop costs only what it must; well above 1.0 is
+host/cache overhead — batch amortizes it.
+
+## Perf notes: window placement
+
+Looping a **global (full-attention) layer** is disproportionately expensive:
+its replay caches grow with full context (× K passes) instead of staying an
+O(sliding_window) ring, its cache KV is re-read K extra times per token at
+full length, and on hardware with no fused kernel for the global head geometry
+(e.g. gemma-4's head_dim-512 MQA globals on GB10) the loop multiplies the
+slowest attention in the model. The paper-recipe window (22, 26) on
+gemma-4-12B straddles global layer 23 — gemma-4 places globals every 6th
+layer (5, 11, …, 47).
+
+`sliding_only_window(model)` picks the global-free window nearest 0.5
+fractional depth instead — (24, 28) on gemma-4-12B — keeping every replay
+cache a fixed ring:
+
+```python
+from loopgraft import sliding_only_window
+handle = graft(model, GraftConfig(window=sliding_only_window(model), K=3, beta=0.5))
+```
+
+Perf-wise this is strictly better; quality is recipe-dependent, so re-run the
+fidelity gate and your evals after moving the window.
+
+## Tests
+
+```bash
+python tests/test_cpu_fidelity.py   # CPU-only, no downloads, ~2 min
+```
+
+Builds a tiny random gemma-4-family model (mixed sliding/global layers, MQA
+globals, `attention_k_eq_v`) and asserts cached grafted decode matches the
+cache-less reference at the ungrafted noise floor, across sliding-ring
+rollover, for straddling, sliding-only, and naive-mode windows.
 
 ## Assumptions
 

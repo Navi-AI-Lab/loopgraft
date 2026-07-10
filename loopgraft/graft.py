@@ -142,3 +142,31 @@ def ungraft(handle: GraftHandle):
     a, b = handle.cfg.window
     for j, i in enumerate(range(a, b)):
         handle.layers[i] = handle.originals[j]
+
+
+def sliding_only_window(model, size=4, frac_depth=0.5):
+    """Best [start, end) window of `size` contiguous sliding-attention layers,
+    nearest `frac_depth` fractional depth.
+
+    Global (full-attention) layers are the expensive ones to loop: their replay
+    caches grow with full context (times K passes) instead of staying an
+    O(sliding_window) ring, and on hardware with no fused kernel for the global
+    head geometry the loop multiplies the slowest attention in the model.
+    A sliding-only window keeps every replay cache a fixed-size ring.
+
+    Accepts a model or a text config. Falls back to the centered window when
+    the config has no `layer_types`. Quality is recipe-dependent — re-run the
+    fidelity gate and your evals after moving the window.
+    """
+    cfg = model if hasattr(model, "num_hidden_layers") else _text_config(model)
+    L = cfg.num_hidden_layers
+    lt = getattr(cfg, "layer_types", None)
+    if lt is None:
+        a = min(max(0, round(L * frac_depth - size / 2)), L - size)
+        return (a, a + size)
+    starts = [i for i in range(L - size + 1)
+              if all(t == "sliding_attention" for t in lt[i:i + size])]
+    if not starts:
+        raise ValueError(f"no global-free window of {size} layers in layer_types")
+    a = min(starts, key=lambda i: abs((i + size / 2) / L - frac_depth))
+    return (a, a + size)
