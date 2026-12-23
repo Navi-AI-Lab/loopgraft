@@ -14,7 +14,8 @@ fidelity gate, and a decode benchmark.
 
 ```
 capture:  g(x0) = window(x0)            # runs normally, writes the main cache
-substeps: x <- x + (window(x) - x)/K    # K damped steps, per-pass replay caches
+substeps: x <- x + (window(x) - x)/K    # K damped steps; the first reuses g(x0),
+                                        # the other K-1 use per-pass replay caches
 output:   beta * g(x0) + (1-beta) * x_K
 ```
 
@@ -22,11 +23,16 @@ Per-pass replay caches keep cached decoding exactly equivalent to the paper's
 full-sequence formulation: at step *t*, substep *p* attends to past tokens'
 pass-*p* key/values, written when those tokens took their own substep *p*.
 
+Replay caches live on the main cache's own layers, so they follow it through
+beam search, cropping, batch expansion, `reset()` and `deepcopy`, and an empty
+cache always starts a new sequence. A cache with a past the graft did not see
+(e.g. prefilled before grafting) raises instead of decoding wrongly.
+
 ## Quickstart: gemma-4-12B-it on GB10
 
 ```python
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+from transformers import AutoModelForCausalLM, AutoTokenizer
 from loopgraft import GraftConfig, graft, ungraft
 
 MODEL = "google/gemma-4-12B-it"  # or a local snapshot
@@ -38,12 +44,10 @@ model.eval()
 # paper recipe: 4-layer window at ~0.5 fractional depth, K=3, beta=0.5
 handle = graft(model, GraftConfig(window=(22, 26), K=3, beta=0.5))
 
-ids = tok.apply_chat_template([{"role": "user", "content": "hi"}],
-                              add_generation_prompt=True, return_tensors="pt").to("cuda")
-handle.new_sequence()  # fresh replay caches — required before EVERY generate()
-out = model.generate(ids, past_key_values=DynamicCache(config=model.config.get_text_config()),
-                     max_new_tokens=256)
-print(tok.decode(out[0, ids.shape[1]:]))
+inputs = tok.apply_chat_template([{"role": "user", "content": "hi"}], add_generation_prompt=True,
+                                 return_tensors="pt", return_dict=True).to("cuda")
+out = model.generate(**inputs, max_new_tokens=256)
+print(tok.decode(out[0, inputs["input_ids"].shape[1]:]))
 
 ungraft(handle)  # model restored in place
 ```
@@ -74,16 +78,16 @@ python -m loopgraft.bench --model /path/to/model --window 22 26 \
 Reports plain vs grafted decode steps/s across batch sizes and context depths,
 against two printed references: the weight-bandwidth ceiling
 (`mem_bandwidth / weight_bytes` — the right mental model on unified-memory
-boxes like GB10) and the graft's **ideal overhead** `1 + K × window/num_layers`
-(its irreducible extra weight traffic; 1.25× for the default 4/48 @ K=3).
+boxes like GB10) and the graft's **ideal overhead** `1 + (K-1) × window/num_layers`
+(its irreducible extra weight traffic; 1.17× for the default 4/48 @ K=3).
 `vs ideal` ≈ 1.0 means the loop costs only what it must; well above 1.0 is
 host/cache overhead — batch amortizes it.
 
 ## Perf notes: window placement
 
 Looping a **global (full-attention) layer** is disproportionately expensive:
-its replay caches grow with full context (× K passes) instead of staying an
-O(sliding_window) ring, its cache KV is re-read K extra times per token at
+its replay caches grow with full context (× K-1 passes) instead of staying an
+O(sliding_window) ring, its cache KV is re-read K-1 extra times per token at
 full length, and on hardware with no fused kernel for the global head geometry
 (e.g. gemma-4's head_dim-512 MQA globals on GB10) the loop multiplies the
 slowest attention in the model. The paper-recipe window (22, 26) on
@@ -105,23 +109,25 @@ fidelity gate and your evals after moving the window.
 ## Tests
 
 ```bash
-python tests/test_cpu_fidelity.py   # CPU-only, no downloads, ~2 min
+pip install -e ".[test]"
+python -m pytest tests   # CPU-only, no downloads, under a minute
 ```
 
-Builds a tiny random gemma-4-family model (mixed sliding/global layers, MQA
-globals, `attention_k_eq_v`) and asserts cached grafted decode matches the
-cache-less reference at the ungrafted noise floor, across sliding-ring
-rollover, for straddling, sliding-only, and naive-mode windows.
+Builds tiny random models (gemma-4 with mixed sliding/global layers, MQA globals
+and optional cross-layer KV sharing; a Qwen3.5 linear-attention hybrid) and
+asserts that cached grafted decode matches the cache-less reference, across
+sliding-ring rollover and after every cache operation `generate()` relies on.
 
-## Assumptions
+## Assumptions and limits
 
-- Decoder layers live in one `nn.ModuleList` and take the shared Cache as a
-  `past_key_values` kwarg (llama/gemma-family, transformers ≥ 5.x; override
-  `cache_kwarg` or pass `layers=` otherwise).
-- Replay caches are `DynamicCache(config=text_config)` so per-layer sliding-ring
-  vs full-length geometry matches the main cache.
-- Models with cross-layer KV sharing: audit donor/reader layer positions before
-  grafting a window that straddles a donor.
+- Decoder layers live in one `nn.ModuleList` and receive the shared `Cache`
+  (llama/gemma/qwen-family, transformers ≥ 5.0). Pass `layers=` if
+  `model.get_decoder().layers` is not the list to graft.
+- Models with cross-layer KV sharing: when the window contains a donor layer,
+  its readers after the window see the donor's last pass.
+- `output_hidden_states` / `output_attentions` also record the replay passes, so
+  a grafted model returns more entries than it has layers.
+- Call `ungraft` before saving: grafting renames the window's `state_dict` keys.
 
 ## Attribution
 
