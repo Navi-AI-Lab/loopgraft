@@ -3,8 +3,8 @@
 Measures steady-state decode steps/s so you can see (a) what the graft
 actually costs against its IDEAL overhead of `1 + (K-1) * window/num_layers`
 extra weight traffic, and (b) how far the host stack sits below the
-weight-bandwidth ceiling (on unified-memory boxes the ceiling is roughly
-mem_bandwidth / weight_bytes). Python/host overhead amortizes with batch; run
+weight-bandwidth ceiling (roughly mem_bandwidth / weight_bytes, printed when
+--mem-bw-gbs is given). Python/host overhead amortizes with batch; run
 this before blaming the graft for slow generation. `vs ideal` near 1.0 means
 the graft costs only its irreducible weight re-reads; well above 1.0 means
 host/cache overhead — try a bigger batch or a sliding-only window
@@ -12,7 +12,7 @@ host/cache overhead — try a bigger batch or a sliding-only window
 
 Usage:
     python -m loopgraft.bench --model <dir> --window 22 26 --batches 1 8 16 24 \
-        --ctx 1024 4096 --mem-bw-gbs 273
+        --ctx 1024 4096 --mem-bw-gbs 1792
 """
 import argparse
 import time
@@ -51,8 +51,8 @@ def main():
     ap.add_argument("--ctx", nargs="+", type=int, default=[1024])
     ap.add_argument("--steps", type=int, default=40)
     ap.add_argument("--attn", default="sdpa")
-    ap.add_argument("--mem-bw-gbs", type=float, default=273.0,
-                    help="memory bandwidth for the ceiling estimate (GB10 LPDDR5X ~273)")
+    ap.add_argument("--mem-bw-gbs", type=float,
+                    help="GPU memory bandwidth, to print the decode ceiling (RTX 5090: 1792)")
     args = ap.parse_args()
 
     model = AutoModelForCausalLM.from_pretrained(
@@ -63,10 +63,10 @@ def main():
     n_layers = len(find_decoder_layers(model))
     wbytes = sum(p.numel() * p.element_size() for p in model.parameters())
     ideal = 1.0 + cfg.replay_passes * (cfg.window[1] - cfg.window[0]) / n_layers
-    ceiling = args.mem_bw_gbs * 1e9 / wbytes
-    print(f"weights {wbytes / 1e9:.1f} GB | bw ceiling ~{ceiling:.1f} tok/s "
-          f"@{args.mem_bw_gbs:.0f} GB/s | ideal graft overhead {ideal:.3f}x "
+    print(f"weights {wbytes / 1e9:.1f} GB | ideal graft overhead {ideal:.3f}x "
           f"(K={cfg.K}, window {cfg.window[1] - cfg.window[0]}/{n_layers})")
+    if args.mem_bw_gbs:
+        print(f"bw ceiling ~{args.mem_bw_gbs * 1e9 / wbytes:.1f} steps/s @{args.mem_bw_gbs:.0f} GB/s")
     print(f"{'ctx':>6s} {'bs':>4s} {'plain steps/s':>14s} {'graft steps/s':>14s} "
           f"{'overhead':>9s} {'vs ideal':>9s} {'plain tok/s':>12s} {'graft tok/s':>12s}")
     for ctx in args.ctx:
