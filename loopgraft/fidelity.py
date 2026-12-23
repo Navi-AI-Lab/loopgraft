@@ -9,24 +9,26 @@ the regime a short gate never exercises). Calibrate against the ungrafted
 noise floor: cached-vs-full disagreement on the plain model is pure attention-
 kernel numerics, and the grafted arms should sit at that floor.
 """
+from contextlib import nullcontext
+
 import torch
 from transformers import DynamicCache
 
-from .graft import GraftConfig, _text_config, graft, ungraft
+from .graft import _text_config, graft
 
 
 @torch.no_grad()
 def _reference_logits(model, full_ids, prompt_len):
-    logits = model(input_ids=full_ids, use_cache=False).logits
-    return logits[0, prompt_len - 1:-1].float()
+    n_compared = full_ids.shape[1] - prompt_len
+    logits = model(input_ids=full_ids, use_cache=False, logits_to_keep=n_compared + 1).logits
+    return logits[0, :-1].float()
 
 
 @torch.no_grad()
-def _cached_logits(model, handle, full_ids, prompt_len):
-    if handle is not None:
-        handle.new_sequence()
+def _cached_logits(model, full_ids, prompt_len):
     cache = DynamicCache(config=_text_config(model))
-    out = model(input_ids=full_ids[:, :prompt_len], past_key_values=cache, use_cache=True)
+    out = model(input_ids=full_ids[:, :prompt_len], past_key_values=cache, use_cache=True,
+                logits_to_keep=1)
     rows = [out.logits[0, -1].float()]
     for t in range(prompt_len, full_ids.shape[1] - 1):
         out = model(input_ids=full_ids[:, t:t + 1], past_key_values=cache, use_cache=True)
@@ -50,16 +52,14 @@ def verify_fidelity(model, prompt_ids_list, cfgs, n_steps=48, cmp_from=0,
 
     results = {}
     for name, cfg in cfgs.items():
-        handle = graft(model, cfg) if cfg is not None else None
         agree, maxd = [], []
-        for p, full in zip(prompt_ids_list, fulls):
-            plen = p.shape[1]
-            ref = _reference_logits(model, full, plen)[cmp_from:]
-            cac = _cached_logits(model, handle, full, plen)[cmp_from:]
-            agree.append((ref.argmax(-1) == cac.argmax(-1)).float().mean().item())
-            maxd.append((ref - cac).abs().max().item())
-        if handle is not None:
-            ungraft(handle)
+        with graft(model, cfg) if cfg is not None else nullcontext():
+            for p, full in zip(prompt_ids_list, fulls):
+                plen = p.shape[1]
+                ref = _reference_logits(model, full, plen)[cmp_from:]
+                cac = _cached_logits(model, full, plen)[cmp_from:]
+                agree.append((ref.argmax(-1) == cac.argmax(-1)).float().mean().item())
+                maxd.append((ref - cac).abs().max().item())
         results[name] = {"top1_agreement": sum(agree) / len(agree),
                          "max_abs_logit_diff": max(maxd)}
 

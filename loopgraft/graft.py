@@ -5,27 +5,29 @@ layers (block-mode recipe of "Training-Free Looped Transformers",
 arXiv:2605.23872):
 
     capture pass:  g(x0) = window(x0)          (runs normally, writes main cache)
-    K substeps:    x <- x + (window(x) - x)/K  (each substep p uses its OWN
-                                                replay KV cache -- see below)
+    K substeps:    x <- x + (window(x) - x)/K  (the first reuses g(x0); each
+                                                later one uses its OWN replay
+                                                KV cache -- see below)
     output:        beta * g(x0) + (1 - beta) * x_K
 
 Per-pass replay caches make cached autoregressive decoding *exactly* equivalent
 to the cache-less full-sequence formulation (up to attention-kernel numerics):
 at step t, substep p attends to past tokens' pass-p key/values, which were
-written when those tokens took their own substep p. Verify with
+written when those tokens took their own substep p. They live on the main cache
+(see `loopgraft.replay`), so they start, move and end with it. Verify with
 `loopgraft.fidelity.verify_fidelity` before trusting generations.
 
-Assumptions (hold for llama/gemma-family models on transformers >= 5.x):
-  - decoder layers live in one nn.ModuleList and accept the shared Cache via a
-    `past_key_values` kwarg;
-  - replay caches are built with DynamicCache(config=<text config>) so
-    per-layer geometry (sliding rings vs full) matches the main cache.
+Assumption (holds for llama/gemma/qwen-family models on transformers >= 5.x):
+decoder layers live in one nn.ModuleList and receive the shared Cache.
 """
 from dataclasses import dataclass, field
+from itertools import chain
+from typing import NamedTuple
 
-import torch
 from torch import nn
-from transformers import DynamicCache
+from transformers import Cache
+
+from .replay import prepare_replays, replaying
 
 
 @dataclass
@@ -34,17 +36,25 @@ class GraftConfig:
     K: int = 3                 # damped substeps
     beta: float = 0.5          # blend: beta*g(x0) + (1-beta)*x_K
     mode: str = "rk"           # "rk" | "naive" (naive = window applied twice; usually destructive)
-    cache_kwarg: str = "past_key_values"
+
+    def __post_init__(self):
+        if self.K < 1:
+            raise ValueError(f"K must be at least 1, got {self.K}")
+        if self.mode not in ("rk", "naive"):
+            raise ValueError(f'mode must be "rk" or "naive", got {self.mode!r}')
+
+    @property
+    def replay_passes(self) -> int:
+        """Window passes per forward beyond the capture pass."""
+        return 1 if self.mode == "naive" else self.K - 1
 
 
 def find_decoder_layers(model):
-    """Largest ModuleList whose members all look like decoder layers."""
-    cands = [m for m in model.modules()
-             if isinstance(m, nn.ModuleList) and len(m) >= 2
-             and all(hasattr(l, "self_attn") or isinstance(l, _WindowLayer) for l in m)]
-    if not cands:
+    """The text decoder's layer list, also inside multimodal models."""
+    layers = getattr(model.get_decoder(), "layers", None)
+    if not isinstance(layers, nn.ModuleList):
         raise ValueError("no decoder-layer ModuleList found; pass layers= explicitly")
-    return max(cands, key=len)
+    return layers
 
 
 def _text_config(model):
@@ -56,59 +66,71 @@ def _h(out):
     return out[0] if isinstance(out, tuple) else out
 
 
+class _LayerCall(NamedTuple):
+    """One window layer's call in the capture pass, kept so replay passes can repeat it."""
+    layer: nn.Module
+    args: tuple
+    kwargs: dict
+    cache: Cache | None
+    cache_idx: int
+
+
 class _State:
-    def __init__(self, cfg: GraftConfig, cache_config):
+    """The forward in progress, shared by a graft's window layers."""
+
+    def __init__(self, cfg: GraftConfig):
         self.cfg = cfg
-        self.cache_config = cache_config
-        self.replay_caches = None
-        self.x0 = None
+        self.begin_forward(None)
+
+    def begin_forward(self, x0):
+        self.x0 = x0
         self.calls = []
 
-    def new_sequence(self):
-        k = max(1, self.cfg.K)
-        self.replay_caches = [DynamicCache(config=self.cache_config) for _ in range(k)]
+    def end_forward(self):
+        """Drop references that would otherwise keep the activations and cache alive."""
+        self.begin_forward(None)
+
+    def run_window(self, x, pass_idx):
+        for call in self.calls:
+            with replaying(call.cache, call.cache_idx, pass_idx):
+                x = _h(call.layer(x, *call.args, **call.kwargs))
+        return x
 
 
 class _WindowLayer(nn.Module):
     """Index-preserving wrapper so the outer forward still hands each position
     its own per-layer masks/rope kwargs."""
 
-    def __init__(self, layer, state, is_first, is_last):
+    def __init__(self, layer, state, position, is_first, is_last):
         super().__init__()
         self.layer = layer
         self.state = state
         self.is_first = is_first
         self.is_last = is_last
-
-    def _run_window(self, x, pass_idx):
-        st = self.state
-        ck = st.cfg.cache_kwarg
-        h = x
-        for lyr, a, kw in st.calls:
-            if kw.get(ck) is not None:
-                if st.replay_caches is None:
-                    raise RuntimeError("call handle.new_sequence() before each cached forward chain")
-                kw = {**kw, ck: st.replay_caches[pass_idx]}
-            h = _h(lyr(h, *a, **kw))
-        return h
+        # `position` is off when the caller passed a slice of the model as `layers=`.
+        self.cache_idx = next(
+            (m.layer_idx for m in layer.modules() if hasattr(m, "layer_idx")), position)
 
     def forward(self, hidden_states, *args, **kwargs):
-        st = self.state
+        st, cfg = self.state, self.state.cfg
         if self.is_first:
-            st.x0, st.calls = hidden_states, []
-        st.calls.append((self.layer, args, kwargs))
+            st.begin_forward(hidden_states)
+        cache = next((v for v in chain(args, kwargs.values()) if isinstance(v, Cache)), None)
+        if cache is not None:
+            prepare_replays(cache, self.cache_idx, cfg)
+        st.calls.append(_LayerCall(self.layer, args, kwargs, cache, self.cache_idx))
         out = self.layer(hidden_states, *args, **kwargs)
         if not self.is_last:
             return out
         g_x0 = _h(out)
-        cfg = st.cfg
         if cfg.mode == "naive":
-            final = self._run_window(g_x0, 0)
+            final = st.run_window(g_x0, 0)
         else:
-            x = st.x0
-            for p in range(cfg.K):
-                x = x + (self._run_window(x, p) - x) / cfg.K
+            x = st.x0 + (g_x0 - st.x0) / cfg.K
+            for pass_idx in range(cfg.replay_passes):
+                x = x + (st.run_window(x, pass_idx) - x) / cfg.K
             final = cfg.beta * g_x0 + (1.0 - cfg.beta) * x
+        st.end_forward()
         if isinstance(out, tuple):
             return (final,) + out[1:]
         return final
@@ -116,25 +138,34 @@ class _WindowLayer(nn.Module):
 
 @dataclass
 class GraftHandle:
+    """An installed graft. As a context manager, it ungrafts on exit."""
     model: object
     cfg: GraftConfig
     layers: nn.ModuleList
     originals: list
     state: _State = field(repr=False, default=None)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        ungraft(self)
+
     def new_sequence(self):
-        """Reset per-pass replay caches. Call before every generate()/cached chain."""
-        self.state.new_sequence()
+        """No-op, kept for code written for 0.1: every empty cache starts a new sequence."""
 
 
 def graft(model, cfg: GraftConfig, layers=None) -> GraftHandle:
     layers = layers if layers is not None else find_decoder_layers(model)
     a, b = cfg.window
-    assert 0 <= a < b <= len(layers), f"window {cfg.window} out of range for {len(layers)} layers"
-    state = _State(cfg, _text_config(model))
+    if not 0 <= a < b <= len(layers):
+        raise ValueError(f"window {cfg.window} out of range for {len(layers)} layers")
     originals = [layers[i] for i in range(a, b)]
-    for j, i in enumerate(range(a, b)):
-        layers[i] = _WindowLayer(originals[j], state, is_first=(j == 0), is_last=(i == b - 1))
+    if any(isinstance(layer, _WindowLayer) for layer in originals):
+        raise ValueError(f"window {cfg.window} overlaps an existing graft; ungraft that one first")
+    state = _State(cfg)
+    for i, layer in zip(range(a, b), originals):
+        layers[i] = _WindowLayer(layer, state, position=i, is_first=(i == a), is_last=(i == b - 1))
     return GraftHandle(model=model, cfg=cfg, layers=layers, originals=originals, state=state)
 
 
@@ -149,7 +180,7 @@ def sliding_only_window(model, size=4, frac_depth=0.5):
     nearest `frac_depth` fractional depth.
 
     Global (full-attention) layers are the expensive ones to loop: their replay
-    caches grow with full context (times K passes) instead of staying an
+    caches grow with full context (times K-1 passes) instead of staying an
     O(sliding_window) ring, and on hardware with no fused kernel for the global
     head geometry the loop multiplies the slowest attention in the model.
     A sliding-only window keeps every replay cache a fixed-size ring.
